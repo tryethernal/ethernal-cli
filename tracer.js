@@ -1,97 +1,105 @@
+/**
+ * @fileoverview Call trace parser (callTracer) and trace support detection.
+ * Mirrors src/lib/callTrace.js and src/lib/tracing.js of tryethernal/ethernal, which the browser uses to push the
+ * same trace shape to POST /api/transactions/:hash/trace.
+ * @module tracer
+ */
+
 const ethers = require('ethers');
 
-exports.parseTrace = async (from, trace, provider) => {
-    if (!trace || !trace.structLogs)
-        return [];
+const BYTECODE_TIMEOUT_MS = 3000;
+// Calls that move no native token, whatever value the tracer reports for them
+const VALUELESS_OPS = ['DELEGATECALL', 'STATICCALL'];
+const METHOD_NOT_FOUND = -32601;
+const UNSUPPORTED_MESSAGE = /debug_traceTransaction.*(does not exist|not (supported|enabled|available|found))|tracer.*(not (found|supported|available)|unsupported)|unknown tracer/i;
 
-    const opCodes = ['CALL', 'CALLCODE', 'DELEGATECALL', 'STATICCALL', 'CREATE', 'CREATE2'];
-    const filteredData = trace.structLogs.filter(log => opCodes.indexOf(log.op) > -1 || log.pc == 1507);
-    const parsedOps = [];
-
-    for (const log of filteredData) {
-        try { 
-            switch(log.op) {
-                case 'CALL':
-                case 'CALLCODE':
-                    const inputStart = parseInt(log.stack[log.stack.length - 4], 16) * 2;
-                    const inputSize = parseInt(log.stack[log.stack.length - 5], 16) * 2;
-                    const input = `0x${log.memory.join('').slice(inputStart, inputStart + inputSize)}`;
-                    
-                    const deeperLogs = trace.structLogs.filter(returnLog => returnLog.pc == log.pc + 1);
-                    const outLog = trace.structLogs[trace.structLogs.indexOf(deeperLogs[0]) - 1];
-
-                    const outLogMemory = Buffer.from(outLog.memory.join(''));
-                    const outStart = parseInt(outLog.stack[outLog.stack.length - 1], 16) * 2;
-                    const outSize = parseInt(outLog.stack[outLog.stack.length - 2], 16) * 2;
-                    const out = `0x${outLogMemory.slice(outStart, outStart + outSize)}`;
-
-                    const address = `0x${log.stack[log.stack.length - 2].slice(-40)}`.toLowerCase();
-                    const bytecode = await provider.getCode(address);
-                    parsedOps.push({
-                        op: log.op,
-                        address: address,
-                        input: input,
-                        returnData: out != '0x' ? out : '',
-                        depth: log.depth,
-                        contractHashedBytecode: ethers.utils.keccak256(bytecode)
-                    })
-                    break;
-                case 'DELEGATECALL':
-                case 'STATICCALL': {
-                    const inputStart = parseInt(log.stack[log.stack.length - 3], 16) * 2;
-                    const inputSize = parseInt(log.stack[log.stack.length - 4], 16) * 2;
-                    const input = `0x${log.memory.join('').slice(inputStart, inputStart + inputSize)}`;
-                    
-                    const deeperLogs = trace.structLogs.filter(returnLog => returnLog.pc == log.pc + 1);
-                    const outLog = trace.structLogs[trace.structLogs.indexOf(deeperLogs[0]) - 1];
-                    const outLogMemory = Buffer.from(outLog.memory.join(''));
-                    const outStart = parseInt(outLog.stack[outLog.stack.length - 1], 16) * 2;
-                    const outSize = parseInt(outLog.stack[outLog.stack.length - 2], 16) * 2;
-                    const out = `0x${outLogMemory.slice(outStart, outStart + outSize)}`;
-
-                    const address = `0x${log.stack[log.stack.length - 2].slice(-40)}`.toLowerCase();
-                    const bytecode = await provider.getCode(address);
-                    parsedOps.push({
-                        op: log.op,
-                        address: address,
-                        input: input,
-                        returnData: out != '0x' ? out : '',
-                        depth: log.depth,
-                        contractHashedBytecode: ethers.utils.keccak256(bytecode)
-                    })
-                    break;
-                }
-                case 'CREATE':
-                case 'CREATE2': {
-                    const stackCopy = [...log.stack];
-                    stackCopy.pop();
-                    const p = parseInt(stackCopy.pop().valueOf(), 16) * 2;
-                    const n = parseInt(stackCopy.pop().valueOf(), 16) * 2;
-                    const s = `0x${stackCopy.pop()}`;
-
-                    const creationBytecode = `0x${log.memory.join('').slice(p, p + n)}`;
-                    const hashedCreationBytecode = ethers.utils.keccak256(creationBytecode);
-
-                    const address = ethers.utils.getCreate2Address(from, s, hashedCreationBytecode);
-
-                    const runtimeBytecode = await provider.getCode(address);
-                    const contractHashedBytecode = ethers.utils.keccak256(runtimeBytecode);
-
-                    parsedOps.push({
-                        op: log.op,
-                        address: address,
-                        depth: log.depth,
-                        contractHashedBytecode: contractHashedBytecode
-                    });
-                    break;
-                }
-                default:
-            }
-        } catch(error) {
-            console.log(error);
-            return [];
-        }
+/**
+ * Hashes the bytecode deployed at an address.
+ *
+ * @param {ethers.providers.Provider} provider - Provider used to fetch the bytecode
+ * @param {string} address - Contract address
+ * @returns {Promise<string|null>} keccak256 of the bytecode, or null for an EOA or when it can't be fetched in time
+ */
+const getBytecodeHash = async (provider, address) => {
+    let timer;
+    try {
+        const bytecode = await Promise.race([
+            provider.getCode(address),
+            new Promise((_, reject) => timer = setTimeout(() => reject(new Error('getCode timed out')), BYTECODE_TIMEOUT_MS))
+        ]);
+        return bytecode != '0x' ? ethers.utils.keccak256(bytecode) : null;
+    } catch(_error) {
+        // Optional data: losing it must not lose the trace
+        return null;
+    } finally {
+        clearTimeout(timer);
     }
+};
 
-    return parsedOps
+/**
+ * Flattens a callTracer result (debug_traceTransaction with { tracer: 'callTracer' })
+ * into the list of steps expected by POST /api/transactions/:hash/trace.
+ * The root call is the transaction itself, so only its sub-calls are returned, starting at depth 1.
+ * Works with Anvil, which can't produce the structLogs the previous parser needed.
+ *
+ * Failed calls (frame with `error`) stay in the trace, with their revert data, but carry no value, and neither do
+ * the calls under them: the backend records every positive step value as a native-token transfer, and a reverted
+ * call, or anything under it, moved nothing. The same goes for every call when the transaction itself failed.
+ * DELEGATECALL and STATICCALL carry no value either: a delegate call reports the value it inherits from its caller
+ * but moves nothing, and a static call can't send any.
+ *
+ * Each callee's bytecode is optional: it only identifies the contract. When it can't be fetched (error, or no answer
+ * within BYTECODE_TIMEOUT_MS) the step is kept with a null hash.
+ *
+ * @param {Object} trace - callTracer result
+ * @param {ethers.providers.Provider} provider - Provider used to fetch each callee's bytecode
+ * @returns {Promise<Array<Object>>} Steps: { op, address, value, input, returnData, depth, contractHashedBytecode }
+ */
+exports.parseCallTrace = async (trace, provider) => {
+    const steps = [];
+
+    const walk = async (calls, depth, reverted) => {
+        for (const call of calls || []) {
+            // A CREATE that failed has no resulting contract address, nothing to record
+            if (!call.to)
+                continue;
+
+            const address = call.to.toLowerCase();
+            const failed = reverted || !!call.error;
+            const movesValue = !VALUELESS_OPS.includes(String(call.type).toUpperCase());
+            const value = call.value && movesValue && !failed ? ethers.BigNumber.from(call.value) : ethers.constants.Zero;
+            steps.push({
+                op: call.type,
+                address,
+                value: value.isZero() ? null : value.toString(),
+                input: call.input,
+                returnData: call.output,
+                depth,
+                contractHashedBytecode: await getBytecodeHash(provider, address)
+            });
+            await walk(call.calls, depth + 1, failed);
+        }
+    };
+
+    await walk(trace.calls, 1, !!trace.error);
+    return steps;
+};
+
+/**
+ * Tells a node that can't trace at all (method or callTracer missing) from a temporary failure (timeout, dropped
+ * connection, transaction not known yet). Asking such a node again can't succeed.
+ * Handles ethers' wrapped JSON-RPC errors, which carry the node's own error in `error`.
+ *
+ * @param {Error} error - Error thrown by the debug_traceTransaction call
+ * @returns {boolean} True when the node definitively doesn't support the call
+ */
+exports.isTraceUnsupportedError = error => {
+    if (!error)
+        return false;
+
+    const inner = error.error || {};
+    if (Number(error.code) === METHOD_NOT_FOUND || Number(inner.code) === METHOD_NOT_FOUND)
+        return true;
+
+    return UNSUPPORTED_MESSAGE.test(`${error.message || ''} ${inner.message || ''}`);
 };
