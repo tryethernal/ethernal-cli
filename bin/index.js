@@ -228,7 +228,7 @@ function watchDirectories() {
                 watchTruffleArtifacts(dir, projectConfig);
             }
             else if (projectType == 'Brownie') {
-                if (!config.dev_deployment_artifacts) {
+                if (!projectConfig.dev_deployment_artifacts) {
                     console.log("Notice: If developing locally make sure to set dev_deployment_artifacts to true in brownie-config.yaml");
                 }
                 watchBrownieArtifacts(dir, projectConfig);
@@ -514,7 +514,7 @@ function* getFoundryArtifacts(broadcastDir, fileName, contractInfoMap) {
         }
 
         if (contractAddress && contractAddress != contractAddresses[contractName]) {
-            contractAddresses[parsedArtifact.contractName] = contractAddress;
+            contractAddresses[contractName] = contractAddress;
 
             if (contractName in contractInfoMap) {
                 var jsonPath = contractInfoMap[contractName].json;
