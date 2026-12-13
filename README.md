@@ -83,7 +83,7 @@ ethernal listen -d ~/solidity/my-project ~/solidity/other-project
 By default, only the name and the ABI of the contract are going to be uploaded. If you want to use the "Storage" tab of contracts page, you'll need to have the AST uploaded as well. To do so, pass the --astUpload flag as a parameter.
 ethernal listen ```--astUpload``` (this will upload the ast field, as well as the source field).
 
-For Brownie projects, the flag ```dev_deployment_artifacts``` needs to be set to ```true``` in ```brownie-config.yaml```. Note: Brownie artifact watching currently fails with a known error in CLI 2.3.2; Foundry and Truffle are unaffected.
+For Brownie projects, the flag ```dev_deployment_artifacts``` needs to be set to ```true``` in ```brownie-config.yaml```.
 
 For Foundry projects, the CLI watches `broadcast/**/run-latest.json` (written by `forge script --broadcast`) and reads names and ABIs from `out/` through `cache/solidity-files-cache.json`, so run `forge build` first. If you see `contractName is null`, run `forge script` in verbose mode (`-vvvv`).
 

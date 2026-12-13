@@ -11,11 +11,13 @@ const inquirer = require('../inquirer');
 const yaml = require('js-yaml');
 const toml = require('toml');
 const TruffleConfig = require('@truffle/config');
-const { parseTrace } = require('../tracer');
+const { parseCallTrace, isTraceUnsupportedError } = require('../tracer');
 const Api = require('../api');
 
 let user, rpcProvider, reconnector;
 let contractAddresses = {};
+// Set once the node says it can't trace: every following transaction would fail the same way
+let traceUnsupported = false;
 
 const API_ROOT = process.env.ETHERNAL_API_ROOT || 'https://api.tryethernal.com';
 const API_TOKEN = process.env.ETHERNAL_API_TOKEN;
@@ -226,7 +228,7 @@ function watchDirectories() {
                 watchTruffleArtifacts(dir, projectConfig);
             }
             else if (projectType == 'Brownie') {
-                if (!config.dev_deployment_artifacts) {
+                if (!projectConfig.dev_deployment_artifacts) {
                     console.log("Notice: If developing locally make sure to set dev_deployment_artifacts to true in brownie-config.yaml");
                 }
                 watchBrownieArtifacts(dir, projectConfig);
@@ -512,7 +514,7 @@ function* getFoundryArtifacts(broadcastDir, fileName, contractInfoMap) {
         }
 
         if (contractAddress && contractAddress != contractAddresses[contractName]) {
-            contractAddresses[parsedArtifact.contractName] = contractAddress;
+            contractAddresses[contractName] = contractAddress;
 
             if (contractName in contractInfoMap) {
                 var jsonPath = contractInfoMap[contractName].json;
@@ -610,10 +612,10 @@ async function syncBlock(block) {
 
             if (shouldSyncTrace()) {
                 try {
-                    await traceTransaction(transaction)
-                    console.log(`Synced trace for transaction ${transaction.hash}`);
-                } catch (_error) {
-                    console.log(`Error while syncing trace for transaction ${transaction.hash}.`);
+                    if (await traceTransaction(transaction))
+                        console.log(`Synced trace for transaction ${transaction.hash}`);
+                } catch (error) {
+                    console.log(`Error while syncing trace for transaction ${transaction.hash}.`, error);
                 }
             }
 
@@ -624,22 +626,28 @@ async function syncBlock(block) {
     }
 }
 
+// 'hardhat': the client pushes traces (default for local workspaces). 'other': pushed by the CLI as well (it can reach the node).
 function shouldSyncTrace() {
-    return api.currentWorkspace && api.currentWorkspace.tracing == 'other';
+    return !traceUnsupported && api.currentWorkspace && ['hardhat', 'other'].includes(api.currentWorkspace.tracing);
 }
 
+// Returns true when a trace was posted, false when the node can't trace (reported once, then not asked again). Throws on any other failure.
 async function traceTransaction(transaction) {
+    let trace;
     try {
-        const trace = await rpcProvider.send('debug_traceTransaction', [transaction.hash, {}]).catch(() => null);
-
-        const parsedTrace = await parseTrace(transaction.to, trace, rpcProvider);
-        return api.syncTrace(transaction.hash, parsedTrace);
+        // callTracer works on Anvil/Hardhat/Geth without enabling step tracing (structLogs are empty on Anvil by default)
+        trace = await rpcProvider.send('debug_traceTransaction', [transaction.hash, { tracer: 'callTracer' }]);
     } catch (error) {
-        if (error.error && error.error.code == '-32601')
-            console.log('debug_traceTransaction is not available');
-        else
-            console.log(error);
+        if (!isTraceUnsupportedError(error))
+            throw error;
+
+        traceUnsupported = true;
+        console.log('debug_traceTransaction with callTracer is not supported by this node, traces will not be recorded.');
+        return false;
     }
+
+    await api.syncTrace(transaction.hash, await parseCallTrace(trace, rpcProvider));
+    return true;
 }
 
 async function login() {
